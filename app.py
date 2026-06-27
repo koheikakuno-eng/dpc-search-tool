@@ -86,6 +86,12 @@ def sidebar_options(conn: sqlite3.Connection) -> Dict[str, Any]:
     pref_labels = ["全て"] + prefs
     prefecture = st.sidebar.selectbox("都道府県", pref_labels)
     min_count = st.sidebar.number_input("最小件数", min_value=1, value=1, step=1)
+    display_mode = st.sidebar.radio(
+        "表示形式",
+        ["詳細表示（DPC・疾患名・手術分類別）", "施設別合計（DPC・疾患名・手術分類を非表示）"],
+        horizontal=False,
+        index=0,
+    )
     limit = st.sidebar.selectbox("表示件数", [50, 100, 200, 500, 1000], index=1)
     return {
         "year": int(year),
@@ -95,6 +101,7 @@ def sidebar_options(conn: sqlite3.Connection) -> Dict[str, Any]:
         "mdc_code": mdc_code,
         "prefecture": None if prefecture == "全て" else prefecture,
         "min_count": int(min_count),
+        "aggregate_by_facility": display_mode.startswith("施設別合計"),
         "limit": int(limit),
     }
 
@@ -161,42 +168,88 @@ def search_kcode(conn: sqlite3.Connection, opts: Dict[str, Any]) -> Tuple[pd.Dat
         return mapping_df, pd.DataFrame()
 
     where, params = base_filters(opts, "cc")
-    sql = f"""
-        WITH target AS (
-            SELECT DISTINCT
-                km.year,
-                km.mdc_code,
-                km.dpc_code,
-                km.mapped_branch_code,
-                km.k_code,
-                km.k_name
-            FROM kcode_mapping km
-            WHERE {' AND '.join(mapping_where)}
-        )
-        SELECT
-            cc.facility_name AS 施設名,
-            COALESCE(f.prefecture, cc.prefecture, '未設定') AS 都道府県,
-            f.dpc_beds AS DPC算定病床数,
-            f.total_beds AS 病床総数,
-            cc.dpc_code AS DPC,
-            cc.disease_name AS 疾患名,
-            cc.branch_code AS 手術分類,
-            cc.case_count AS 件数,
-            GROUP_CONCAT(DISTINCT target.k_code || ' ' || COALESCE(target.k_name, '')) AS 該当Kコード
-        FROM case_counts cc
-        JOIN target
-          ON cc.year = target.year
-         AND cc.mdc_code = target.mdc_code
-         AND cc.dpc_code = target.dpc_code
-         AND cc.branch_code = target.mapped_branch_code
-        LEFT JOIN facilities f
-          ON f.year = cc.year
-         AND f.facility_code = cc.facility_code
-        WHERE {where}
-        GROUP BY cc.id
-        ORDER BY cc.case_count DESC, cc.facility_name ASC
-        LIMIT ?
-    """
+    if opts.get("aggregate_by_facility"):
+        sql = f"""
+            WITH target_groups AS (
+                SELECT
+                    km.year,
+                    km.mdc_code,
+                    km.dpc_code,
+                    km.mapped_branch_code,
+                    GROUP_CONCAT(DISTINCT km.k_code || ' ' || COALESCE(km.k_name, '')) AS kcodes
+                FROM kcode_mapping km
+                WHERE {' AND '.join(mapping_where)}
+                GROUP BY km.year, km.mdc_code, km.dpc_code, km.mapped_branch_code
+            ),
+            matched AS (
+                SELECT
+                    cc.id,
+                    cc.facility_code,
+                    cc.facility_name,
+                    COALESCE(f.prefecture, cc.prefecture, '未設定') AS prefecture,
+                    f.dpc_beds,
+                    f.total_beds,
+                    cc.case_count,
+                    target_groups.kcodes
+                FROM case_counts cc
+                JOIN target_groups
+                  ON cc.year = target_groups.year
+                 AND cc.mdc_code = target_groups.mdc_code
+                 AND cc.dpc_code = target_groups.dpc_code
+                 AND cc.branch_code = target_groups.mapped_branch_code
+                LEFT JOIN facilities f
+                  ON f.year = cc.year
+                 AND f.facility_code = cc.facility_code
+                WHERE {where}
+            )
+            SELECT
+                facility_name AS 施設名,
+                prefecture AS 都道府県,
+                dpc_beds AS DPC算定病床数,
+                total_beds AS 病床総数,
+                SUM(case_count) AS 件数,
+                GROUP_CONCAT(DISTINCT kcodes) AS 該当Kコード
+            FROM matched
+            GROUP BY facility_code, facility_name, prefecture, dpc_beds, total_beds
+            ORDER BY SUM(case_count) DESC, facility_name ASC
+            LIMIT ?
+        """
+    else:
+        sql = f"""
+            WITH target_groups AS (
+                SELECT
+                    km.year,
+                    km.mdc_code,
+                    km.dpc_code,
+                    km.mapped_branch_code,
+                    GROUP_CONCAT(DISTINCT km.k_code || ' ' || COALESCE(km.k_name, '')) AS kcodes
+                FROM kcode_mapping km
+                WHERE {' AND '.join(mapping_where)}
+                GROUP BY km.year, km.mdc_code, km.dpc_code, km.mapped_branch_code
+            )
+            SELECT
+                cc.facility_name AS 施設名,
+                COALESCE(f.prefecture, cc.prefecture, '未設定') AS 都道府県,
+                f.dpc_beds AS DPC算定病床数,
+                f.total_beds AS 病床総数,
+                cc.dpc_code AS DPC,
+                cc.disease_name AS 疾患名,
+                cc.branch_code AS 手術分類,
+                cc.case_count AS 件数,
+                target_groups.kcodes AS 該当Kコード
+            FROM case_counts cc
+            JOIN target_groups
+              ON cc.year = target_groups.year
+             AND cc.mdc_code = target_groups.mdc_code
+             AND cc.dpc_code = target_groups.dpc_code
+             AND cc.branch_code = target_groups.mapped_branch_code
+            LEFT JOIN facilities f
+              ON f.year = cc.year
+             AND f.facility_code = cc.facility_code
+            WHERE {where}
+            ORDER BY cc.case_count DESC, cc.facility_name ASC
+            LIMIT ?
+        """
     df = read_df(conn, sql, tuple(mapping_params + params + [opts["limit"]]))
     return mapping_df, df
 
@@ -220,25 +273,43 @@ def search_normal(conn: sqlite3.Connection, opts: Dict[str, Any]) -> pd.DataFram
             params.append(f"%{token}%")
         where += " AND " + combine_keyword_clauses(clauses, opts.get("keyword_logic", "AND"))
 
-    sql = f"""
-        SELECT
-            cc.facility_name AS 施設名,
-            COALESCE(f.prefecture, cc.prefecture, '未設定') AS 都道府県,
-            f.dpc_beds AS DPC算定病床数,
-            f.total_beds AS 病床総数,
-            cc.dpc_code AS DPC,
-            cc.disease_name AS 疾患名,
-            cc.branch_code AS 手術分類,
-            cc.branch_name AS 分類名,
-            cc.case_count AS 件数
-        FROM case_counts cc
-        LEFT JOIN facilities f
-          ON f.year = cc.year
-         AND f.facility_code = cc.facility_code
-        WHERE {where}
-        ORDER BY cc.case_count DESC, cc.facility_name ASC
-        LIMIT ?
-    """
+    if opts.get("aggregate_by_facility"):
+        sql = f"""
+            SELECT
+                cc.facility_name AS 施設名,
+                COALESCE(f.prefecture, cc.prefecture, '未設定') AS 都道府県,
+                f.dpc_beds AS DPC算定病床数,
+                f.total_beds AS 病床総数,
+                SUM(cc.case_count) AS 件数
+            FROM case_counts cc
+            LEFT JOIN facilities f
+              ON f.year = cc.year
+             AND f.facility_code = cc.facility_code
+            WHERE {where}
+            GROUP BY cc.facility_code, cc.facility_name, COALESCE(f.prefecture, cc.prefecture, '未設定'), f.dpc_beds, f.total_beds
+            ORDER BY SUM(cc.case_count) DESC, cc.facility_name ASC
+            LIMIT ?
+        """
+    else:
+        sql = f"""
+            SELECT
+                cc.facility_name AS 施設名,
+                COALESCE(f.prefecture, cc.prefecture, '未設定') AS 都道府県,
+                f.dpc_beds AS DPC算定病床数,
+                f.total_beds AS 病床総数,
+                cc.dpc_code AS DPC,
+                cc.disease_name AS 疾患名,
+                cc.branch_code AS 手術分類,
+                cc.branch_name AS 分類名,
+                cc.case_count AS 件数
+            FROM case_counts cc
+            LEFT JOIN facilities f
+              ON f.year = cc.year
+             AND f.facility_code = cc.facility_code
+            WHERE {where}
+            ORDER BY cc.case_count DESC, cc.facility_name ASC
+            LIMIT ?
+        """
     return read_df(conn, sql, tuple(params + [opts["limit"]]))
 
 
@@ -275,8 +346,8 @@ def render_metadata(conn: sqlite3.Connection) -> None:
 
 
 def main() -> None:
-    st.set_page_config(page_title="DPC施設別症例数検索 v0.2.3 R6", layout="wide")
-    st.title("DPC施設別症例数検索ツール v0.2.3（令和6年度MDC06版）")
+    st.set_page_config(page_title="DPC施設別症例数検索 v0.2.4 R6", layout="wide")
+    st.title("DPC施設別症例数検索ツール v0.2.4（令和6年度MDC06版）")
     st.caption("令和6年度MDC06版。DB設計は全MDC対応です。施設概要表から都道府県・病床数も保持しています。")
 
     conn = connect()
@@ -289,6 +360,7 @@ def main() -> None:
             "- 件数列のみを対象にしています。在院日数列は検索対象外です。\n"
             "- 施設概要表から、都道府県、DPC算定病床数、病床総数、病院類型などを施設マスタに保持しています。検索結果には主要項目のみ表示します。\n"
             "- キーワードはスペース、全角スペース、カンマ区切りで複数語句を指定できます。AND/ORはサイドバーで選択できます。\n"
+            "- 表示形式で『施設別合計』を選ぶと、DPC・疾患名・手術分類を非表示にし、施設ごとの件数合計を表示します。\n"
             "- Kコード・K名称検索では、Kコード単独の算定回数ではなく、電子点数表で対応するDPC手術分類グループの施設別件数を表示します。"
         )
 
